@@ -1,0 +1,297 @@
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rechelist-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      APP_ENV: testing
+      APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      DB_CONNECTION: sqlite
+      DB_DATABASE: ":memory:"
+      CACHE_DRIVER: array
+      QUEUE_CONNECTION: sync
+      SESSION_DRIVER: array
+      COMPOSER_MIRROR_PATH_REPOS: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: curl, gd, mbstring, pdo_mysql, pdo_sqlite, zip, intl, bcmath
+          tools: composer:v2
+          coverage: none
+
+      - name: Prepare Laravel test environment
+        run: |
+          set -euo pipefail
+          cp .env.example .env
+          mkdir -p storage/app/public storage/framework/{cache/data,sessions,testing,views} storage/logs bootstrap/cache
+
+      - name: Validate Composer manifests
+        run: composer validate --strict --no-check-all --no-interaction
+
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          composer install --no-plugins --no-scripts --no-interaction --prefer-dist --no-progress --optimize-autoloader
+          composer install --no-interaction --prefer-dist --no-progress --optimize-autoloader
+          git diff --exit-code -- composer.lock
+
+      - name: Check installed platform requirements
+        run: composer check-platform-reqs
+
+      - name: Run Laravel tests
+        run: php artisan test
+
+      - name: Check production dependencies
+        run: |
+          set -euo pipefail
+          composer install --no-dev --no-interaction --prefer-dist --no-progress --optimize-autoloader
+          git diff --exit-code -- composer.lock
+          composer check-platform-reqs --no-dev
+
+      - name: Assemble source release
+        run: |
+          set -euo pipefail
+          package_dir="$RUNNER_TEMP/backend-release"
+          mkdir -p "$package_dir"
+          rsync -a ./ "$package_dir/" \
+            --exclude='/.git/' \
+            --exclude='/.env*' \
+            --exclude='/vendor/' \
+            --exclude='/node_modules/' \
+            --exclude='/storage/' \
+            --exclude='/public/storage' \
+            --exclude='/public/vendor/core/' \
+            --exclude='/public/themes/' \
+            --exclude='/bootstrap/cache/*.php' \
+            --exclude='*.sql' \
+            --exclude='*.sql.*' \
+            --exclude='*.dump' \
+            --exclude='*.dump.*' \
+            --exclude='*.zip' \
+            --exclude='*.tar' \
+            --exclude='*.tar.*' \
+            --exclude='*.tgz' \
+            --exclude='*.7z' \
+            --exclude='*.rar' \
+            --exclude='*.log' \
+            --exclude='error_log' \
+            --exclude='*.bak' \
+            --exclude='*.backup*' \
+            --exclude='*.old' \
+            --exclude='*.orig' \
+            --exclude='*.save'
+
+      - name: Upload source release
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: rechelist-backend-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/backend-release
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: ci
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: rechelist-backend-production
+      cancel-in-progress: false
+    env:
+      RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      RELEASE_ROOT: /var/www/backend/rechelist-releases
+    steps:
+      - name: Validate production configuration
+        env:
+          PROD_SSH_HOST: ${{ vars.PROD_SSH_HOST }}
+          PROD_SSH_USER: ${{ vars.PROD_SSH_USER }}
+          PROD_BACKEND_HEALTH_URL: ${{ vars.PROD_BACKEND_HEALTH_URL }}
+          BACKEND_PHP84_COMPATIBILITY_CONFIRMED: ${{ vars.BACKEND_PHP84_COMPATIBILITY_CONFIRMED }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+          PROD_SSH_KNOWN_HOSTS: ${{ secrets.PROD_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "$PROD_SSH_HOST" ]] || missing+=(PROD_SSH_HOST)
+          [[ -n "$PROD_SSH_USER" ]] || missing+=(PROD_SSH_USER)
+          [[ -n "$PROD_BACKEND_HEALTH_URL" ]] || missing+=(PROD_BACKEND_HEALTH_URL)
+          [[ -n "$PROD_SSH_PASSWORD" ]] || missing+=(PROD_SSH_PASSWORD)
+          [[ -n "$PROD_SSH_KNOWN_HOSTS" ]] || missing+=(PROD_SSH_KNOWN_HOSTS)
+          if (( ${#missing[@]} )); then
+            printf '::error::Missing production environment variables or secrets: %s\n' "${missing[*]}"
+            exit 1
+          fi
+          if [[ "$BACKEND_PHP84_COMPATIBILITY_CONFIRMED" != "true" ]]; then
+            echo "::error::Production PHP 8.4 compatibility is not confirmed; do not enable this gate until production checks are complete."
+            exit 1
+          fi
+          if [[ "$PROD_BACKEND_HEALTH_URL" != "https://rechelistpharma.com/admin/api/healthz" ]]; then
+            echo "::error::PROD_BACKEND_HEALTH_URL must be the verified public health URL."
+            exit 1
+          fi
+          if [[ "$PROD_SSH_HOST" != "62.72.29.98" || "$PROD_SSH_USER" != "root" ]]; then
+            echo "::error::The verified server setup currently requires PROD_SSH_HOST=62.72.29.98 and PROD_SSH_USER=root."
+            exit 1
+          fi
+
+      - name: Download source release
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8
+        with:
+          name: rechelist-backend-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/backend-release
+
+      - name: Configure password SSH with a pinned host key
+        timeout-minutes: 2
+        env:
+          PROD_SSH_HOST: ${{ vars.PROD_SSH_HOST }}
+          PROD_SSH_USER: ${{ vars.PROD_SSH_USER }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+          PROD_SSH_KNOWN_HOSTS: ${{ secrets.PROD_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "$PROD_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          ssh-keygen -F "$PROD_SSH_HOST" -f "$HOME/.ssh/known_hosts" > /dev/null || {
+            echo "::error::PROD_SSH_KNOWN_HOSTS does not contain the production host."
+            exit 1
+          }
+          cat > "$HOME/.ssh/config" <<EOF
+          Host production
+            HostName $PROD_SSH_HOST
+            User $PROD_SSH_USER
+            PreferredAuthentications password
+            PubkeyAuthentication no
+            NumberOfPasswordPrompts 1
+            StrictHostKeyChecking yes
+            UserKnownHostsFile $HOME/.ssh/known_hosts
+            ServerAliveInterval 30
+          EOF
+          cat > "$RUNNER_TEMP/backend-askpass" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$PROD_SSH_PASSWORD"
+          EOF
+          chmod 600 "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
+          chmod 700 "$RUNNER_TEMP/backend-askpass"
+          export SSH_ASKPASS="$RUNNER_TEMP/backend-askpass"
+          export SSH_ASKPASS_REQUIRE=force
+          export DISPLAY=:0
+          {
+            printf 'SSH_ASKPASS=%s\n' "$SSH_ASKPASS"
+            printf 'SSH_ASKPASS_REQUIRE=force\n'
+            printf 'DISPLAY=:0\n'
+          } >> "$GITHUB_ENV"
+          ssh production true
+
+      - name: Check production release prerequisites
+        id: preflight
+        timeout-minutes: 3
+        env:
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          previous="$(ssh production bash -s -- "$RELEASE_ID" < "$RUNNER_TEMP/backend-release/.github/scripts/server-preflight.sh")"
+          printf 'previous=%s\n' "$previous" >> "$GITHUB_OUTPUT"
+
+      - name: Create inactive release
+        timeout-minutes: 2
+        env:
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ssh production bash -s -- "$RELEASE_ID" < "$RUNNER_TEMP/backend-release/.github/scripts/server-create-release.sh"
+
+      - name: Transfer source release
+        timeout-minutes: 30
+        env:
+          PREVIOUS_RELEASE: ${{ steps.preflight.outputs.previous }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          rsync -azc --no-owner --no-group --stats \
+            --copy-dest="$PREVIOUS_RELEASE" \
+            "$RUNNER_TEMP/backend-release/" "production:$RELEASE_ROOT/$RELEASE_ID/"
+
+      - name: Install dependencies and prepare Laravel
+        timeout-minutes: 50
+        env:
+          PREVIOUS_RELEASE: ${{ steps.preflight.outputs.previous }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ssh production bash -s -- "$RELEASE_ID" "$PREVIOUS_RELEASE" < "$RUNNER_TEMP/backend-release/.github/scripts/server-prepare-release.sh"
+
+      - name: Activate release and reload PHP-FPM
+        id: switch
+        timeout-minutes: 3
+        env:
+          PREVIOUS_RELEASE: ${{ steps.preflight.outputs.previous }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ssh production bash -s -- activate "$RELEASE_ID" "$PREVIOUS_RELEASE" < "$RUNNER_TEMP/backend-release/.github/scripts/server-switch-release.sh"
+
+      - name: Verify public production health
+        id: verify
+        timeout-minutes: 10
+        env:
+          PROD_BACKEND_HEALTH_URL: ${{ vars.PROD_BACKEND_HEALTH_URL }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          headers="$RUNNER_TEMP/backend-health.headers"
+          body="$RUNNER_TEMP/backend-health.json"
+          healthy=false
+          for attempt in {1..12}; do
+            if status="$(curl --silent --show-error --max-time 15 \
+                --header 'Cache-Control: no-cache' --dump-header "$headers" \
+                --output "$body" --write-out '%{http_code}' "$PROD_BACKEND_HEALTH_URL")"; then
+              if [[ "$status" == 200 ]] && jq -e '.status == "ok"' "$body" > /dev/null && \
+                awk -v expected="$RELEASE_ID" '{sub(/\r$/, ""); if (tolower($1) == "x-backend-release:" && $2 == expected) found=1} END {exit !found}' "$headers"; then
+                healthy=true
+                break
+              fi
+            fi
+            sleep 5
+          done
+          if [[ "$healthy" != true ]]; then
+            echo "::error::Public health check failed or did not serve the expected release."
+            exit 1
+          fi
+          ssh production python3 - "$RELEASE_ID" < "$RUNNER_TEMP/backend-release/.github/scripts/server-check-live.py"
+
+      - name: Roll back failed release and reload PHP-FPM
+        if: always() && steps.preflight.outputs.previous != '' && steps.switch.outcome != 'skipped' && steps.verify.outcome != 'success'
+        timeout-minutes: 10
+        env:
+          PREVIOUS_RELEASE: ${{ steps.preflight.outputs.previous }}
+          PROD_SSH_PASSWORD: ${{ secrets.PROD_SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ssh production bash -s -- rollback "$RELEASE_ID" "$PREVIOUS_RELEASE" < "$RUNNER_TEMP/backend-release/.github/scripts/server-switch-release.sh"
+          ssh production python3 - "$(basename "$PREVIOUS_RELEASE")" < "$RUNNER_TEMP/backend-release/.github/scripts/server-check-live.py"
+          echo "::error::Production was rolled back to the previous release."
