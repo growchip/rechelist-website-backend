@@ -44,6 +44,7 @@ return [
 
     'debug' => (bool) env('APP_DEBUG', false),
     'api_key' => env('API_KEY'),
+    'release_id' => env('BACKEND_RELEASE_ID'),
 
 
     /*

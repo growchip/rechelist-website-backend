@@ -1,6 +1,8 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\HealthCheckController;
+use Botble\Api\Http\Middleware\ApiKeyMiddleware;
 use App\Http\Controllers\API\HomeController;
 use App\Http\Controllers\API\MenuController;
 use App\Http\Controllers\API\TestimonialApiController;
@@ -27,6 +29,8 @@ use App\Http\Controllers\API\FaqController;
 |
 */
 
+Route::get('/healthz', HealthCheckController::class)
+    ->withoutMiddleware(ApiKeyMiddleware::class);
 
 Route::prefix('v1')->group(function () {
 Route::get('/products', [HomeController::class, 'productList']);
@@ -56,8 +60,6 @@ Route::get('/faqs', [FaqController::class, 'index']);
 Route::get('/product/{slug}', [HomeController::class, 'productDetail']);
 
 });
-
-
 
 
 
